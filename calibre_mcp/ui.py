@@ -1,6 +1,6 @@
 from qt.core import QApplication, QMenu
 
-from calibre.gui2 import error_dialog, info_dialog
+from calibre.gui2 import Dispatcher, error_dialog, info_dialog
 from calibre.gui2.actions import InterfaceAction
 
 from calibre_plugins.calibre_mcp.config import prefs
@@ -43,7 +43,9 @@ class MCPAction(InterfaceAction):
     def start_server(self, quiet=False):
         if self.server is not None and self.server.running:
             return
-        server = MCPServer(lambda: self.db, prefs['port'])
+        # Dispatcher runs the refresh in the GUI thread, as calibre does for changes from its content server.
+        server = MCPServer(lambda: self.db, prefs['port'], allow_writes=lambda: prefs['allow_writes'],
+                           notify=Dispatcher(self.gui.handle_changes_from_server))
         try:
             server.start()
         except OSError as e:

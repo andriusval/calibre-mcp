@@ -41,7 +41,9 @@ on your computer.
   author.
 - **Your reading, too.** Highlights and notes you made in calibre's viewer are
   available to Claude, so it knows what *you* found important.
-- **Read-only.** No tool can change a book, a tag or a highlight.
+- **Read-only by default.** No tool can change a book, a tag or a highlight
+  until you allow changes in the plugin settings. Then each change needs your
+  approval of a plan first. See [Change the library](#change-the-library).
 - **Local.** The server listens on `127.0.0.1` only. Nothing is uploaded
   except what Claude reads to answer you. [Privacy policy](PRIVACY.md).
 - **Zero dependencies.** Standard-library Python on both sides; nothing to
@@ -109,6 +111,33 @@ That's it. Keep calibre open, and ask away.
 | `find_duplicates` | Groups of books with the same title and first author |
 | `get_cover` | The cover image of a book, scaled down |
 
+## Change the library
+
+The tools below appear only when you turn on **Allow MCP clients to change the
+library** in the plugin settings. They are off by default. After you change the
+setting, reconnect the MCP client, so that it gets the new list of tools.
+
+| Tool | What it does |
+| - | - |
+| `update_metadata` | Change the title, authors, tags, series, rating, description, publisher, date, languages or identifiers of a book |
+| `update_metadata_bulk` | Set the same fields on many books, or add or remove tags, authors or languages |
+| `rename_author`, `rename_tag`, `rename_series` | Rename in every book; merges with a name that exists |
+| `merge_books` | Move the formats of duplicate books to one book, then remove the duplicates |
+| `remove_books` | Move books to the calibre trash |
+| `set_cover` | Set the cover from a local image file |
+| `add_books` | Add e-book files or folders |
+
+Each change takes two calls. The first call changes nothing and returns a plan
+and a token. The client applies the plan only when it sends the token back, and
+the skill tells Claude to ask you first. The token includes the current values,
+so the client cannot apply a plan that is out of date.
+
+Before each change, the plugin copies the library database to
+`plugins/calibre_mcp_backups/<library id>/` in the calibre settings folder and
+keeps the last 5 copies. Removed and merged books go to the calibre trash, so
+you can restore them with **Remove books → Restore recently deleted**. calibre
+shows each change at once, as it does for changes from its content server.
+
 ## Codex and other MCP clients
 
 The calibre side is a plain MCP server, so any client that runs local
@@ -138,7 +167,8 @@ calibre-mcp isn't listed there. Your library never leaves your machine.
 ## Settings
 
 **Preferences → Plugins → Calibre MCP → Customize plugin**: the port (default
-`8395`) and whether the server starts with calibre.
+`8395`) and whether the server starts with calibre. There you can also let MCP
+clients change the library (off by default).
 
 ## Privacy and security
 
@@ -155,6 +185,10 @@ calibre-mcp isn't listed there. Your library never leaves your machine.
 - There is no authentication: any process on your machine can read the
   library while calibre runs. That is the same access those processes already
   have to the library folder.
+- When you allow changes, any process on your machine can also change the
+  library through the server. The plan and token protect against mistakes, not
+  against a program that wants to do harm. Text in a book can also ask a model
+  to make a change, so read each plan before you approve it.
 
 ## How it works
 

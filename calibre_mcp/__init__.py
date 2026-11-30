@@ -5,7 +5,8 @@ class CalibreMCPPlugin(InterfaceActionBase):
     name = 'Calibre MCP'
     description = (
         'Serves the current library to Claude and other MCP clients over '
-        'streamable HTTP on 127.0.0.1. Read-only.'
+        'streamable HTTP on 127.0.0.1. Read-only, unless you allow changes '
+        'in its settings.'
     )
     supported_platforms = ['windows', 'osx', 'linux']
     author = 'Chris Sivori'

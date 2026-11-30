@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 from .tools import TOOLS, TOOLS_BY_NAME, ToolContent, ToolError
+from .write_tools import WRITE_TOOLS, WRITE_TOOLS_BY_NAME
 
 ENDPOINT = '/mcp'
 SUPPORTED_VERSIONS = ('2025-11-25', '2025-06-18', '2025-03-26')
@@ -34,6 +35,13 @@ def _error(req_id, code, message):
     return {'jsonrpc': '2.0', 'id': req_id, 'error': {'code': code, 'message': message}}
 
 
+WRITES_OFF = (
+    'Changes to the library are turned off. The user can turn them on in calibre: '
+    'Preferences > Plugins > Calibre MCP > Customize plugin. Then reconnect the MCP client, '
+    'so that it gets the new list of tools.'
+)
+
+
 def _tool_text(payload, is_error=False):
     if isinstance(payload, ToolContent):
         return {'content': list(payload), 'isError': is_error}
@@ -44,10 +52,13 @@ def _tool_text(payload, is_error=False):
 class MCPServer:
     '''Owns the HTTP server thread. ``get_db`` returns the current Cache.'''
 
-    def __init__(self, get_db, port, log=print):
+    def __init__(self, get_db, port, log=print, allow_writes=lambda: False, notify=None):
         self.get_db = get_db
         self.port = port
         self.log = log
+        self.allow_writes = allow_writes
+        # Without a change event the GUI keeps showing old values, because it does not read the database again.
+        self.notify = notify or (lambda library_path, event: None)
         self.httpd = None
         self.thread = None
 
@@ -92,9 +103,10 @@ class MCPServer:
             if method == 'ping':
                 return _result(req_id, {})
             if method == 'tools/list':
+                tools = TOOLS + WRITE_TOOLS if self.allow_writes() else TOOLS
                 return _result(req_id, {'tools': [
                     {k: t[k] for k in ('name', 'title', 'description', 'inputSchema', 'annotations')}
-                    for t in TOOLS
+                    for t in tools
                 ]})
             if method == 'tools/call':
                 return _result(req_id, self.call_tool(params))
@@ -113,17 +125,29 @@ class MCPServer:
             'capabilities': {'tools': {'listChanged': False}},
             'serverInfo': SERVER_INFO,
             'instructions': (
-                "Read-only access to the user's calibre ebook library. Use "
+                "Access to the user's calibre ebook library. Use "
                 'search_books for metadata, search_full_text / get_passage for '
                 'the text of the books, get_annotations for highlights.'
+                + (' Tools that change the library return a plan first. Show it to the '
+                   'user and confirm only after the user approves.'
+                   if self.allow_writes() else ' The library is read-only.')
             ),
         }
 
+    def _notify(self, db, event):
+        # The change is already in the library, so a failed GUI refresh must not turn it into an error.
+        try:
+            self.notify(db.backend.library_path, event)
+        except Exception as e:
+            self.log(f'calibre-mcp: could not refresh the GUI: {e!r}')
+
     def call_tool(self, params):
         name = params.get('name')
-        tool = TOOLS_BY_NAME.get(name)
+        tool = TOOLS_BY_NAME.get(name) or WRITE_TOOLS_BY_NAME.get(name)
         if tool is None:
             raise _InvalidParams(f'Unknown tool: {name}')
+        if tool.get('write') and not self.allow_writes():
+            return _tool_text(WRITES_OFF, True)
         args = params.get('arguments') or {}
         if not isinstance(args, dict):
             raise _InvalidParams('arguments must be an object')
@@ -138,6 +162,11 @@ class MCPServer:
         if db is None:
             return _tool_text('No calibre library is open.', True)
         try:
+            if tool.get('write'):
+                result = tool['fn'](db, lambda event: self._notify(db, event), **args)
+                if result.get('applied'):
+                    self.log(f'calibre-mcp: {name} changed the library')
+                return _tool_text(result)
             return _tool_text(tool['fn'](db, **args))
         except ToolError as e:
             return _tool_text(str(e), True)
