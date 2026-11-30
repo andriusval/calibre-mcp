@@ -99,7 +99,8 @@ That's it. Keep calibre open, and ask away.
 | Tool | What it does |
 | - | - |
 | `library_info` | Book count, full-text indexing status, annotation count |
-| `search_books` | Metadata search in calibre syntax: `author:dickens`, `tags:Fiction and pubdate:<1900` |
+| `search_books` | Metadata search in calibre syntax: `author:dickens`, `tags:Fiction and pubdate:<1900`; `offset` gives the next page |
+| `library_stats` | Counts by format, language and identifier, and the books with gaps: no cover, ISBN, description and more |
 | `get_book` | Full metadata for one book, including description and custom columns |
 | `list_categories` | Tags, authors, series, publishers or languages, with counts |
 | `search_full_text` | Search inside the books; one highlighted snippet per matching book |

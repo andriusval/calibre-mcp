@@ -74,7 +74,12 @@ def library_info(db):
     }
 
 
-def search_books(db, query='', limit=25):
+def search_books(db, query='', limit=25, offset=0):
+    # The server does not apply the schema, so a client can send any number.
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+        raise ToolError('limit must be a whole number from 1 to 200.')
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ToolError('offset must be a whole number that is 0 or more.')
     # allow_templates=False: calibre's template: search can run Python
     # ("python:" templates), which would let any caller execute code.
     try:
@@ -84,7 +89,51 @@ def search_books(db, query='', limit=25):
     ids = sorted(ids, key=lambda i: db.field_for('sort', i) or '')
     return {
         'total': len(ids),
-        'books': [_book_summary(db, i) for i in ids[:limit]],
+        'offset': offset,
+        'books': [_book_summary(db, i) for i in ids[offset:offset + limit]],
+    }
+
+
+def library_stats(db, sample=20):
+    if isinstance(sample, bool) or not isinstance(sample, int) or not 0 <= sample <= 200:
+        raise ToolError('sample must be a whole number from 0 to 200.')
+    ids = sorted(db.all_book_ids())
+    get = {f: db.all_field_for(f, ids) for f in (
+        'formats', 'languages', 'identifiers', 'cover', 'comments', 'publisher', 'pubdate', 'tags', 'rating')}
+    formats, languages, identifiers = {}, {}, {}
+    for i in ids:
+        for fmt in get['formats'][i] or ():
+            formats[fmt] = formats.get(fmt, 0) + 1
+        for lang in get['languages'][i] or ():
+            languages[lang] = languages.get(lang, 0) + 1
+        for kind in get['identifiers'][i] or {}:
+            identifiers[kind] = identifiers.get(kind, 0) + 1
+    tests = {
+        'formats': lambda i: not get['formats'][i],
+        'cover': lambda i: not get['cover'][i],
+        'isbn': lambda i: 'isbn' not in (get['identifiers'][i] or {}),
+        # calibre can keep an empty description as HTML, such as <div><p></p></div>.
+        'description': lambda i: not re.sub(r'<[^>]*>|&nbsp;|\s', '', get['comments'][i] or ''),
+        'publisher': lambda i: not get['publisher'][i],
+        'published_date': lambda i: get['pubdate'][i] is None or is_date_undefined(get['pubdate'][i]),
+        'languages': lambda i: not get['languages'][i],
+        'tags': lambda i: not get['tags'][i],
+        'rating': lambda i: not get['rating'][i],
+    }
+    missing = {}
+    for name, test in tests.items():
+        found = [i for i in ids if test(i)]
+        missing[name] = {'books': len(found), 'book_ids': found[:sample]}
+
+    def most(counts):
+        return dict(sorted(counts.items(), key=lambda x: (-x[1], x[0])))
+
+    return {
+        'book_count': len(ids),
+        'formats': most(formats),
+        'languages': most(languages),
+        'identifier_types': most(identifiers),
+        'missing': missing,
     }
 
 
@@ -279,7 +328,8 @@ TOOLS = [
         'description': (
             'Search book metadata using calibre search syntax, e.g. "chess", '
             '"author:dickens", "tags:Fiction and pubdate:<1900", "series:true". '
-            'An empty query lists every book. Results are sorted by title.'
+            'An empty query lists every book. Results are sorted by title. Use offset '
+            'to get the next page.'
         ),
         'fn': search_books,
         'inputSchema': {
@@ -287,7 +337,23 @@ TOOLS = [
             'properties': {
                 'query': {'type': 'string', 'description': 'calibre search expression'},
                 'limit': _limit(25, 200),
+                'offset': {'type': 'integer', 'minimum': 0, 'default': 0,
+                           'description': 'Skip this many books, to get the next page'},
             },
+        },
+    },
+    {
+        'name': 'library_stats',
+        'title': 'Library statistics',
+        'description': (
+            'Book counts by format, language and identifier type, and the books that have no '
+            'formats, cover, ISBN, description, publisher, published date, languages, tags or '
+            'rating. For each gap it gives the count and the first book ids (sample).'
+        ),
+        'fn': library_stats,
+        'inputSchema': {
+            'type': 'object',
+            'properties': {'sample': {'type': 'integer', 'minimum': 0, 'maximum': 200, 'default': 20}},
         },
     },
     {

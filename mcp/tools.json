@@ -15,7 +15,7 @@
   {
     "name": "search_books",
     "title": "Search books",
-    "description": "Search book metadata using calibre search syntax, e.g. \"chess\", \"author:dickens\", \"tags:Fiction and pubdate:<1900\", \"series:true\". An empty query lists every book. Results are sorted by title.",
+    "description": "Search book metadata using calibre search syntax, e.g. \"chess\", \"author:dickens\", \"tags:Fiction and pubdate:<1900\", \"series:true\". An empty query lists every book. Results are sorted by title. Use offset to get the next page.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -28,6 +28,32 @@
           "minimum": 1,
           "maximum": 200,
           "default": 25
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Skip this many books, to get the next page"
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "library_stats",
+    "title": "Library statistics",
+    "description": "Book counts by format, language and identifier type, and the books that have no formats, cover, ISBN, description, publisher, published date, languages, tags or rating. For each gap it gives the count and the first book ids (sample).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "sample": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 200,
+          "default": 20
         }
       }
     },

@@ -114,6 +114,16 @@ def test_tools(db, ids):
         pass
     check('template searches cannot run code', not os.path.exists(marker))
     check('search_books respects limit', len(tools.search_books(db, limit=1)['books']) == 1)
+    first, second = (tools.search_books(db, limit=1, offset=o)['books'][0]['id'] for o in (0, 1))
+    check('search_books offset gives the next page', first != second
+          and second == tools.search_books(db, limit=2)['books'][1]['id'])
+    check('search_books offset past the end is empty', tools.search_books(db, offset=10)['books'] == [])
+    for bad in ({'offset': -1}, {'limit': 0}, {'limit': 201}):
+        try:
+            tools.search_books(db, **bad)
+            check(f'search_books refuses {bad}', False)
+        except tools.ToolError:
+            check(f'search_books refuses {bad}', True)
 
     b = tools.get_book(db, dickens)
     check('get_book has formats', b['formats'] == ['TXT'], b)
@@ -175,7 +185,7 @@ def test_http(db, ids):
 
         status, r = rpc(url, 'tools/list', headers={'MCP-Protocol-Version': '2025-06-18'})
         names = [t['name'] for t in r['result']['tools']]
-        check('tools/list returns 9 tools', len(names) == 9, names)
+        check('tools/list returns 10 tools', len(names) == 10, names)
         check('every tool has a title', all(t.get('title') for t in r['result']['tools']))
         with open(TOOLS_JSON, encoding='utf-8') as f:
             exported = json.load(f)
@@ -257,6 +267,14 @@ def test_read_tools(path):
     db, ids = build_library(path)
     dickens, chess = ids[0], ids[1]
     try:
+        db.set_field('comments', {ids[2]: '<div><p> </p></div>'})
+        s = tools.library_stats(db, sample=1)
+        check('library_stats counts formats', s['book_count'] == 3 and s['formats'] == {'TXT': 1}, s)
+        check('library_stats finds gaps', s['missing']['formats']['books'] == 2
+              and s['missing']['cover']['books'] == 3 and s['missing']['tags']['books'] == 0
+              and len(s['missing']['isbn']['book_ids']) == 1, s['missing'])
+        check('library_stats counts an empty HTML description as missing',
+              s['missing']['description']['book_ids'] == [ids[2]], s['missing']['description'])
         check('find_duplicates finds no groups', tools.find_duplicates(db)['total_groups'] == 0)
         dup = db.add_books([(Metadata('The Tale of Two Cities!', ['charles dickens']), {})])[0][0]
         groups = tools.find_duplicates(db)
@@ -314,7 +332,7 @@ def test_bridge(port):
     check('bridge: one reply per request, none for notifications', [x['id'] for x in r] == [0, 1, 2, 3], r)
     check('bridge: rejects the 2026-07-28 probe so clients fall back', 'error' in r[0], r[0])
     check('bridge: initialize', r[1]['result']['protocolVersion'] == '2025-06-18', r[1])
-    check('bridge: tools/list forwarded', len(r[2]['result']['tools']) == 9, r[2])
+    check('bridge: tools/list forwarded', len(r[2]['result']['tools']) == 10, r[2])
     payload = json.loads(r[3]['result']['content'][0]['text'])
     check('bridge: tools/call forwarded', payload['total'] == 1, payload)
 
@@ -324,7 +342,7 @@ def test_bridge(port):
         dead = s.getsockname()[1]
     r = bridge(dead, init, tools_list, call)
     check('bridge offline: initialize still works', 'result' in r[0], r)
-    check('bridge offline: tools/list from tools.json', len(r[1]['result']['tools']) == 9, r[1])
+    check('bridge offline: tools/list from tools.json', len(r[1]['result']['tools']) == 10, r[1])
     check('bridge offline: tools/call says to open calibre',
           r[2]['result']['isError'] and 'open calibre' in r[2]['result']['content'][0]['text'], r[2])
 
