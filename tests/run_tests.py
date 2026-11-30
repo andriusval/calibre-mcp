@@ -352,7 +352,7 @@ def test_writes(path):
     db, ids = build_library(path)
     dickens, chess, notes = ids
     events = []
-    notify = events.append
+    notify = wt.Context(events.append, {'daily': True, 'daily_keep': 2, 'each_write': True, 'each_write_keep': 3})
     work = os.path.join(path, '..', 'files')
     os.mkdir(work)
 
@@ -376,9 +376,12 @@ def test_writes(path):
               and set(db.field_for('tags', dickens)) == {'Classics', 'Novel'}
               and db.field_for('pubdate', dickens).year == 1859
               and db.field_for('languages', dickens) == ('eng',), done)
-        check('update_metadata keeps a backup', os.path.exists(done['backup']), done)
+        names = [os.path.basename(p) for p in done['backups']]
+        check('the first change of the day makes a copy for each strategy', len(names) == 2
+              and names[0].startswith('write-') and names[1].startswith('daily-')
+              and all(os.path.exists(p) for p in done['backups']), done)
         import sqlite3
-        copy = sqlite3.connect(done['backup'])
+        copy = sqlite3.connect(done['backups'][0])
         rating = copy.execute('SELECT count(*) FROM books_ratings_link WHERE book=?', (dickens,)).fetchone()[0]
         copy.close()
         check('the backup has the state before the change', rating == 0, rating)
@@ -491,9 +494,39 @@ def test_writes(path):
         fails('add_books stops in a folder with too many files', wt.add_books, [work], text='more than 2 files')
         wt.MAX_SCANNED_FILES = old_limit
 
-        backups = sorted(os.listdir(wt.backup_folder(db)))
-        check('only the last backups stay', len(backups) == wt.MAX_BACKUPS, backups)
-        check('the newest backup stays', os.path.basename(done['backup']) == backups[-1], (done['backup'], backups))
+        folder = wt.backup_folder(db)
+        writes = sorted(f for f in os.listdir(folder) if f.startswith('write-'))
+        dailies = [f for f in os.listdir(folder) if f.startswith('daily-')]
+        check('only the last copies before a change stay', len(writes) == 3, writes)
+        check('a later change of the same day makes no daily copy', len(dailies) == 1, dailies)
+        check('the newest copy stays', os.path.basename(done['backups'][0]) == writes[-1], (done['backups'], writes))
+        for day in ('20200101', '20200102', '20200103'):
+            open(os.path.join(folder, f'daily-{day}.db'), 'w').close()
+        wt._prune(folder, 'daily-', 2)
+        dailies = sorted(f for f in os.listdir(folder) if f.startswith('daily-'))
+        check('only the last daily copies stay', len(dailies) == 2 and dailies[0] == 'daily-20200103.db', dailies)
+        plan = wt.update_metadata(db, wt.Context(), chess, {'publisher': 'Nobody'})
+        done = wt.update_metadata(db, wt.Context(policy={'daily': False, 'each_write': False}), chess,
+                                  {'publisher': 'Nobody'}, confirmation_token=plan['confirmation_token'])
+        check('no copy when the user turns off both strategies', done['applied'] and done['backups'] == [], done)
+        daily_only = wt.Context(policy={'daily': True, 'daily_keep': 2, 'each_write': False, 'each_write_keep': 1})
+        plan = wt.update_metadata(db, daily_only, chess, {'publisher': 'Somebody'})
+        done = wt.update_metadata(db, daily_only, chess, {'publisher': 'Somebody'},
+                                  confirmation_token=plan['confirmation_token'])
+        writes = [f for f in os.listdir(folder) if f.startswith('write-')]
+        check('a later change names the daily copy of the day', [os.path.basename(p) for p in done['backups']]
+              == [dailies[-1]], done)
+        check('a lower number in the settings works at once', len(writes) == 1, writes)
+        locked = os.path.join(folder, 'write-20000101-000000-000000.db')
+        open(locked, 'w').close()
+        os.chmod(folder, 0o500)
+        try:
+            plan = wt.update_metadata(db, daily_only, chess, {'publisher': 'Anybody'})
+            done = wt.update_metadata(db, daily_only, chess, {'publisher': 'Anybody'},
+                                      confirmation_token=plan['confirmation_token'])
+            check('a copy that cannot be deleted does not stop the change', done['applied'], done)
+        finally:
+            os.chmod(folder, 0o700)
         fails('get_cover checks max_size', lambda db, notify, *a: tools.get_cover(db, *a), chess, 0, text='max_size')
     finally:
         db.close()

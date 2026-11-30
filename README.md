@@ -132,9 +132,19 @@ and a token. The client applies the plan only when it sends the token back, and
 the skill tells Claude to ask you first. The token includes the current values,
 so the client cannot apply a plan that is out of date.
 
-Before each change, the plugin copies the library database to
-`plugins/calibre_mcp_backups/<library id>/` in the calibre settings folder and
-keeps the last 5 copies. Removed and merged books go to the calibre trash, so
+The plugin keeps copies of the library database in
+`plugins/calibre_mcp_backups/<library id>/` in the calibre settings folder. In
+the plugin settings, under **Database backup strategy**, you select one or both
+strategies:
+
+- **Once per day**: a copy before the first change of each day
+  (`daily-YYYYMMDD.db`).
+- **Before each change**: a copy before each change (`write-…db`).
+
+Each strategy keeps its own number of copies (7 by default) and deletes older
+ones. A copy takes about 0.3 s for a database of 70 MB. The copies contain only
+the database, not book files or covers. Removed and merged books go to the
+calibre trash, so
 you can restore them with **Remove books → Restore recently deleted**. calibre
 shows each change at once, as it does for changes from its content server.
 

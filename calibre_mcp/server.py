@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 from .tools import TOOLS, TOOLS_BY_NAME, ToolContent, ToolError
-from .write_tools import WRITE_TOOLS, WRITE_TOOLS_BY_NAME
+from .write_tools import WRITE_TOOLS, WRITE_TOOLS_BY_NAME, Context
 
 ENDPOINT = '/mcp'
 SUPPORTED_VERSIONS = ('2025-11-25', '2025-06-18', '2025-03-26')
@@ -52,13 +52,15 @@ def _tool_text(payload, is_error=False):
 class MCPServer:
     '''Owns the HTTP server thread. ``get_db`` returns the current Cache.'''
 
-    def __init__(self, get_db, port, log=print, allow_writes=lambda: False, notify=None):
+    def __init__(self, get_db, port, log=print, allow_writes=lambda: False, notify=None,
+                 backup_policy=lambda: None):
         self.get_db = get_db
         self.port = port
         self.log = log
         self.allow_writes = allow_writes
         # Without a change event the GUI keeps showing old values, because it does not read the database again.
         self.notify = notify or (lambda library_path, event: None)
+        self.backup_policy = backup_policy
         self.httpd = None
         self.thread = None
 
@@ -163,7 +165,8 @@ class MCPServer:
             return _tool_text('No calibre library is open.', True)
         try:
             if tool.get('write'):
-                result = tool['fn'](db, lambda event: self._notify(db, event), **args)
+                ctx = Context(lambda event: self._notify(db, event), self.backup_policy())
+                result = tool['fn'](db, ctx, **args)
                 if result.get('applied'):
                     self.log(f'calibre-mcp: {name} changed the library')
                 return _tool_text(result)

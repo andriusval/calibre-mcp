@@ -45,7 +45,11 @@ class MCPAction(InterfaceAction):
             return
         # Dispatcher runs the refresh in the GUI thread, as calibre does for changes from its content server.
         server = MCPServer(lambda: self.db, prefs['port'], allow_writes=lambda: prefs['allow_writes'],
-                           notify=Dispatcher(self.gui.handle_changes_from_server))
+                           notify=Dispatcher(self.gui.handle_changes_from_server),
+                           backup_policy=lambda: {
+                               'daily': prefs['backup_daily'], 'daily_keep': prefs['backup_daily_keep'],
+                               'each_write': prefs['backup_each_write'],
+                               'each_write_keep': prefs['backup_each_write_keep']})
         try:
             server.start()
         except OSError as e:

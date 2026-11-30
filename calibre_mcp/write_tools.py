@@ -4,8 +4,11 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
-from datetime import datetime
+import threading
+from contextlib import suppress
+from datetime import datetime, timezone
 from pathlib import Path
 
 from calibre.srv.changes import BooksAdded, BooksDeleted, FormatsAdded, MetadataChanged
@@ -13,7 +16,6 @@ from calibre.utils.date import is_date_undefined
 
 from .tools import ToolError, _book_summary, _require_book
 
-MAX_BACKUPS = 5
 MAX_BULK_BOOKS = 500
 MAX_REMOVE_BOOKS = 50
 MAX_ADD_FILES = 200
@@ -59,11 +61,24 @@ def backup_folder(db):
     return os.path.join(root, db.library_id)
 
 
-def _backup(db):
-    folder = backup_folder(db)
-    os.makedirs(folder, exist_ok=True)
-    # Microseconds make each name unique, so the names sort in time order.
-    path = os.path.join(folder, datetime.now().strftime('metadata-%Y%m%d-%H%M%S-%f.db'))
+DEFAULT_POLICY = {'daily': True, 'daily_keep': 7, 'each_write': True, 'each_write_keep': 7}
+
+
+class Context:
+    # The server reads the settings at each call, so a change in the settings dialog works without a restart.
+    def __init__(self, notify=None, policy=None):
+        self.notify = notify or (lambda event: None)
+        self.policy = {**DEFAULT_POLICY, **(policy or {})}
+
+    def backup(self, db):
+        return _backup(db, self.policy)
+
+
+# The HTTP server runs each request in its own thread, and two backups at the same time must not delete the same file.
+_BACKUP_LOCK = threading.Lock()
+
+
+def _copy_db(db, path):
     # A second connection works when another calibre thread holds the calibre connection, and the read lock stops writes.
     with db.read_lock:
         src = sqlite3.connect(Path(db.backend.dbpath).as_uri() + '?mode=ro', uri=True)
@@ -75,10 +90,45 @@ def _backup(db):
                 dst.close()
         finally:
             src.close()
-    old = sorted(f for f in os.listdir(folder) if f.startswith('metadata-') and f.endswith('.db'))
-    for name in old[:-MAX_BACKUPS]:
-        os.remove(os.path.join(folder, name))
-    return path
+
+
+def _prune(folder, prefix, keep, protect=()):
+    # The names contain the date and time, so a name sort is a time sort.
+    old = sorted(f for f in os.listdir(folder) if f.startswith(prefix) and f.endswith('.db'))
+    for name in old[:-keep] if keep > 0 else old:
+        path = os.path.join(folder, name)
+        if path in protect:
+            continue
+        # A copy that another program has open must not stop the change.
+        with suppress(OSError):
+            os.remove(path)
+
+
+def _backup(db, policy):
+    folder = backup_folder(db)
+    daily = os.path.join(folder, datetime.now().strftime('daily-%Y%m%d.db'))
+    made = []
+    with _BACKUP_LOCK:
+        if policy['each_write'] or policy['daily']:
+            os.makedirs(folder, exist_ok=True)
+        if policy['each_write']:
+            # UTC time does not go back at the end of summer time, so the names stay in time order.
+            path = os.path.join(folder, datetime.now(timezone.utc).strftime('write-%Y%m%d-%H%M%S-%f.db'))
+            _copy_db(db, path)
+            made.append(path)
+        if policy['daily'] and not os.path.exists(daily):
+            if made:
+                shutil.copyfile(made[0], daily)
+            else:
+                _copy_db(db, daily)
+        if os.path.isdir(folder):
+            # Prune both kinds at each change, so a lower number in the settings works at once.
+            _prune(folder, 'write-', policy['each_write_keep'], made)
+            _prune(folder, 'daily-', policy['daily_keep'], (daily,))
+    # Also give the daily copy of an earlier change today, because it has a state from before this change too.
+    if policy['daily'] and os.path.exists(daily):
+        made.append(daily)
+    return made
 
 
 def _short(db, book_id):
@@ -224,7 +274,7 @@ def _diff(db, book_id, proposed):
     return changes
 
 
-def update_metadata(db, notify, book_id, fields, confirmation_token=None):
+def update_metadata(db, ctx, book_id, fields, confirmation_token=None):
     _require_book(db, book_id)
     _check_fields(fields)
     proposed = {f: _normalize(f, v) for f, v in fields.items()}
@@ -233,16 +283,16 @@ def update_metadata(db, notify, book_id, fields, confirmation_token=None):
         raise ToolError('Nothing to change: the book already has these values.')
 
     def apply():
-        backup = _backup(db)
+        backups = ctx.backup(db)
         _write(db, {book_id: changes})
-        notify(MetadataChanged([book_id]))
-        return {'book': {'id': book_id, **{f: _current(db, f, book_id) for f in changes}}, 'backup': backup}
+        ctx.notify(MetadataChanged([book_id]))
+        return {'book': {'id': book_id, **{f: _current(db, f, book_id) for f in changes}}, 'backups': backups}
 
     plan = {'action': 'update_metadata', 'book': _short(db, book_id), 'changes': changes}
     return _confirm('update_metadata', [book_id, changes], confirmation_token, plan, apply)
 
 
-def update_metadata_bulk(db, notify, book_ids, fields, list_mode='replace', confirmation_token=None):
+def update_metadata_bulk(db, ctx, book_ids, fields, list_mode='replace', confirmation_token=None):
     if not isinstance(book_ids, list) or not book_ids:
         raise ToolError('book_ids must be a list with one or more book ids.')
     if len(book_ids) > MAX_BULK_BOOKS:
@@ -279,10 +329,10 @@ def update_metadata_bulk(db, notify, book_ids, fields, list_mode='replace', conf
         raise ToolError('Nothing to change: all books already have these values.')
 
     def apply():
-        backup = _backup(db)
+        backups = ctx.backup(db)
         _write(db, changes)
-        notify(MetadataChanged(changes))
-        return {'books_changed': len(changes), 'backup': backup}
+        ctx.notify(MetadataChanged(changes))
+        return {'books_changed': len(changes), 'backups': backups}
 
     rows = [{**_short(db, bid), 'changes': c} for bid, c in list(changes.items())[:MAX_PLAN_ROWS]]
     plan = {
@@ -293,7 +343,7 @@ def update_metadata_bulk(db, notify, book_ids, fields, list_mode='replace', conf
     return _confirm('update_metadata_bulk', changes, confirmation_token, plan, apply)
 
 
-def _rename(db, notify, field, label, old, new, confirmation_token):
+def _rename(db, ctx, field, label, old, new, confirmation_token):
     old = _text('old_name', old, required=True)
     new = _text('new_name', new, required=True)
     if new == old:
@@ -308,11 +358,11 @@ def _rename(db, notify, field, label, old, new, confirmation_token):
     merge = any(n.lower() == new.lower() and i != item_id for i, n in names.items())
 
     def apply():
-        backup = _backup(db)
+        backups = ctx.backup(db)
         # change_index=False keeps the position of each book in its series.
         affected = db.rename_items(field, {item_id: new}, change_index=False)[0]
-        notify(MetadataChanged(affected))
-        return {'books_changed': len(affected), 'backup': backup}
+        ctx.notify(MetadataChanged(affected))
+        return {'books_changed': len(affected), 'backups': backups}
 
     plan = {
         'action': f'rename_{label}', 'old_name': old, 'new_name': new,
@@ -322,16 +372,16 @@ def _rename(db, notify, field, label, old, new, confirmation_token):
     return _confirm(f'rename_{label}', [old, new, book_ids], confirmation_token, plan, apply)
 
 
-def rename_author(db, notify, old_name, new_name, confirmation_token=None):
-    return _rename(db, notify, 'authors', 'author', old_name, new_name, confirmation_token)
+def rename_author(db, ctx, old_name, new_name, confirmation_token=None):
+    return _rename(db, ctx, 'authors', 'author', old_name, new_name, confirmation_token)
 
 
-def rename_tag(db, notify, old_name, new_name, confirmation_token=None):
-    return _rename(db, notify, 'tags', 'tag', old_name, new_name, confirmation_token)
+def rename_tag(db, ctx, old_name, new_name, confirmation_token=None):
+    return _rename(db, ctx, 'tags', 'tag', old_name, new_name, confirmation_token)
 
 
-def rename_series(db, notify, old_name, new_name, confirmation_token=None):
-    return _rename(db, notify, 'series', 'series', old_name, new_name, confirmation_token)
+def rename_series(db, ctx, old_name, new_name, confirmation_token=None):
+    return _rename(db, ctx, 'series', 'series', old_name, new_name, confirmation_token)
 
 
 def _book_ids(db, book_ids, maximum):
@@ -344,15 +394,15 @@ def _book_ids(db, book_ids, maximum):
     return sorted(set(book_ids))
 
 
-def remove_books(db, notify, book_ids, confirmation_token=None):
+def remove_books(db, ctx, book_ids, confirmation_token=None):
     book_ids = _book_ids(db, book_ids, MAX_REMOVE_BOOKS)
     rows = [{**_short(db, b), 'formats': list(db.formats(b))} for b in book_ids]
 
     def apply():
-        backup = _backup(db)
+        backups = ctx.backup(db)
         db.remove_books(book_ids, permanent=False)
-        notify(BooksDeleted(book_ids))
-        return {'books_removed': len(book_ids), 'backup': backup}
+        ctx.notify(BooksDeleted(book_ids))
+        return {'books_removed': len(book_ids), 'backups': backups}
 
     plan = {
         'action': 'remove_books', 'books': rows,
@@ -362,7 +412,7 @@ def remove_books(db, notify, book_ids, confirmation_token=None):
     return _confirm('remove_books', rows, confirmation_token, plan, apply)
 
 
-def merge_books(db, notify, keep_id, merge_ids, confirmation_token=None):
+def merge_books(db, ctx, keep_id, merge_ids, confirmation_token=None):
     _require_book(db, keep_id)
     merge_ids = _book_ids(db, merge_ids, MAX_REMOVE_BOOKS)
     if keep_id in merge_ids:
@@ -381,7 +431,7 @@ def merge_books(db, notify, keep_id, merge_ids, confirmation_token=None):
                      'copy_cover': copy_cover})
 
     def apply():
-        backup = _backup(db)
+        backups = ctx.backup(db)
         added, removed, failed = [], [], []
         for row in rows:
             mid = row['id']
@@ -405,12 +455,12 @@ def merge_books(db, notify, keep_id, merge_ids, confirmation_token=None):
             removed.append(mid)
         if removed:
             db.remove_books(removed, permanent=False)
-            notify(BooksDeleted(removed))
+            ctx.notify(BooksDeleted(removed))
         if added:
-            notify(FormatsAdded({keep_id: added}))
-        notify(MetadataChanged([keep_id]))
+            ctx.notify(FormatsAdded({keep_id: added}))
+        ctx.notify(MetadataChanged([keep_id]))
         return {'kept': {**_short(db, keep_id), 'formats': list(db.formats(keep_id))},
-                'books_removed': removed, 'failed': failed, 'backup': backup}
+                'books_removed': removed, 'failed': failed, 'backups': backups}
 
     plan = {
         'action': 'merge_books', 'keep': {**_short(db, keep_id), 'formats': list(db.formats(keep_id))},
@@ -432,7 +482,7 @@ def _read_file(path, limit):
         return f.read()
 
 
-def set_cover(db, notify, book_id, image_path, confirmation_token=None):
+def set_cover(db, ctx, book_id, image_path, confirmation_token=None):
     _require_book(db, book_id)
     data = _read_file(image_path, MAX_COVER_BYTES)
     from calibre.utils.imghdr import what
@@ -442,10 +492,10 @@ def set_cover(db, notify, book_id, image_path, confirmation_token=None):
     has_cover = bool(db.field_for('cover', book_id))
 
     def apply():
-        backup = _backup(db)
+        backups = ctx.backup(db)
         db.set_cover({book_id: data})
-        notify(MetadataChanged([book_id]))
-        return {'book': _short(db, book_id), 'backup': backup}
+        ctx.notify(MetadataChanged([book_id]))
+        return {'book': _short(db, book_id), 'backups': backups}
 
     plan = {'action': 'set_cover', 'book': _short(db, book_id), 'replaces_existing_cover': has_cover,
             'image': {'path': image_path, 'type': kind, 'bytes': len(data)}}
@@ -503,7 +553,7 @@ def _read_metadata(fmts):
     return metadata_from_filename(os.path.basename(next(iter(fmts.values()))))
 
 
-def add_books(db, notify, paths, confirmation_token=None):
+def add_books(db, ctx, paths, confirmation_token=None):
     books = _book_files(paths)
     rows = []
     for fmts in books:
@@ -517,7 +567,7 @@ def add_books(db, notify, paths, confirmation_token=None):
     state = [[r['files'], [os.path.getsize(p) for p in r['files'].values()]] for r in view]
 
     def apply():
-        backup = _backup(db)
+        backups = ctx.backup(db)
         added, duplicates, failed = [], [], []
         for row in rows:
             # calibre's own check compares only titles, so use the title and authors check of the plan.
@@ -531,9 +581,9 @@ def add_books(db, notify, paths, confirmation_token=None):
                 continue
             added.extend(ids)
         if added:
-            notify(BooksAdded(added))
+            ctx.notify(BooksAdded(added))
         return {'added': [_book_summary(db, b) for b in added], 'skipped_duplicates': duplicates,
-                'failed': failed, 'backup': backup}
+                'failed': failed, 'backups': backups}
 
     plan = {
         'action': 'add_books', 'books_to_add': len(view), 'books': view[:MAX_PLAN_ROWS],
@@ -559,8 +609,8 @@ FIELDS = {
 }
 PLAN_NOTE = (
     ' Without confirmation_token it changes nothing and returns a plan. Show the plan to the '
-    'user, and call again with the token only after the user approves. calibre keeps a backup '
-    'of the database before each change.'
+    'user, and call again with the token only after the user approves. The plugin keeps copies '
+    'of the database as the user set in its settings.'
 )
 
 
