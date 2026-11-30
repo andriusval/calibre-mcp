@@ -126,6 +126,10 @@ setting, reconnect the MCP client, so that it gets the new list of tools.
 | `remove_books` | Move books to the calibre trash |
 | `set_cover` | Set the cover from a local image file |
 | `add_books` | Add e-book files or folders |
+| `download_metadata` | Look up a book in the metadata sources of calibre and rank the candidates |
+| `apply_downloaded_metadata` | Set the metadata (and a cover) of a candidate on the book |
+| `convert_books` | Convert books to another format in the calibre job queue |
+| `conversion_status` | Show the state of the conversions |
 
 Each change takes two calls. The first call changes nothing and returns a plan
 and a token. The client applies the plan only when it sends the token back, and
@@ -147,6 +151,34 @@ the database, not book files or covers. Removed and merged books go to the
 calibre trash, so
 you can restore them with **Remove books → Restore recently deleted**. calibre
 shows each change at once, as it does for changes from its content server.
+
+### Metadata downloads
+
+`download_metadata` uses the metadata sources that you enabled in calibre
+(**Preferences → Metadata download**), such as Google and Amazon. It sends the
+title, the authors and the identifiers of the book to these sources.
+
+Sources often find a different book or a different edition. So the tool compares each
+candidate with the book: the title, the authors and the ISBN. It gives a
+confidence (high, medium or low), and puts the best match first. A candidate
+with an extra author, such as an adapter, gets a lower confidence. If no
+candidate matches well, Claude can try again with a corrected title, authors
+or ISBN.
+
+`apply_downloaded_metadata` sets the candidate on the book, after a plan.
+It does not use the fields that you ignore in the calibre download settings.
+It adds the tags of the candidate to the tags of the book, and adds only the
+identifiers that the book does not have. It keeps your form of an author name. With `cover`, it also downloads a cover.
+
+### Conversion
+
+`convert_books` puts the conversions in the calibre job queue, as the
+**Convert books** button does, and opens no dialog. calibre uses the
+conversion settings saved for each book, or else its default settings. The tool
+skips a book that has the output format already, unless you allow Claude to
+replace it. The database copies do not contain book files, so you cannot
+restore a replaced format from them. `conversion_status` shows when the jobs
+finish.
 
 ## Codex and other MCP clients
 
@@ -195,6 +227,8 @@ clients change the library (off by default).
 - There is no authentication: any process on your machine can read the
   library while calibre runs. That is the same access those processes already
   have to the library folder.
+- When you allow changes, the metadata download tools can send the title, the
+  authors and the identifiers of a book to your calibre metadata sources. Other tools do not use the network.
 - When you allow changes, any process on your machine can also change the
   library through the server. The plan and token protect against mistakes, not
   against a program that wants to do harm. Text in a book can also ask a model

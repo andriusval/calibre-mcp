@@ -15,6 +15,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -24,8 +25,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from calibre.ebooks.metadata.book.base import Metadata  # noqa: E402
 from calibre.library import db as open_db  # noqa: E402
 
-from calibre_mcp import tools, write_tools  # noqa: E402
-from calibre_mcp.server import MCPServer  # noqa: E402
+from calibre_mcp import job_tools, tools, write_tools  # noqa: E402
+from calibre_mcp.server import CHANGE_TOOLS, MCPServer  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BRIDGE = os.path.join(ROOT, 'mcp', 'bridge.py')
@@ -325,9 +326,9 @@ def test_http_writes(db, ids):
         status, r = rpc(url, 'tools/list')
         names = {t['name'] for t in r['result']['tools']}
         check('tools/list adds the write tools when changes are on',
-              len(names) == len(tools.TOOLS) + len(write_tools.WRITE_TOOLS)
+              len(names) == len(tools.TOOLS) + len(CHANGE_TOOLS)
               and 'update_metadata' in names, sorted(names))
-        writes = [t for t in r['result']['tools'] if t['name'] in write_tools.WRITE_TOOLS_BY_NAME]
+        writes = [t for t in r['result']['tools'] if t['name'] in {w['name'] for w in write_tools.WRITE_TOOLS}]
         check('write tools are not marked read-only', all(
             t['annotations']['readOnlyHint'] is False for t in writes))
         status, r = rpc(url, 'initialize', {'protocolVersion': '2025-06-18'})
@@ -580,6 +581,217 @@ def export_tools():
     print(f'wrote {TOOLS_JSON}')
 
 
+def test_job_tools(path):
+    jt = job_tools
+    db, ids = build_library(path)
+    dickens, chess, notes = ids
+    db.set_field('identifiers', {dickens: {'goodreads': '1953'}})
+    events = []
+
+    def fails(name, fn, *args, text='', **kw):
+        try:
+            fn(*args, **kw)
+            check(name, False, 'no error')
+        except tools.ToolError as e:
+            check(name, text in str(e), e)
+
+    from calibre.utils.date import parse_only_date
+    good = Metadata('A Tale of Two Cities', ['Dickens, Charles'])
+    good.publisher = 'Penguin'
+    good.pubdate = parse_only_date('2003-01-30')
+    good.identifiers = {'isbn': '9780141439600', 'google': 'g1'}
+    good.languages = ['eng']
+    good.tags = ['Classics', 'History']
+    good.comments = '<p>A novel of London and Paris.</p>'
+    good.rating = 4
+    wrong = Metadata('A Tale of Two Kitties', ['Someone Else'])
+    wrong.identifiers = {'isbn': '9780000000002'}
+    unknown = Metadata(_('Unknown'), ['Charles Dickens'])  # noqa: F821
+    adapted = Metadata('A Tale of Two Cities', ['Charles Dickens', 'Globe Fearon'])
+    calls = []
+
+    def fake_identify(title, authors, identifiers, timeout):
+        calls.append((title, authors, identifiers))
+        return [adapted, wrong, good, unknown]
+
+    jt._identify = fake_identify
+    ctx = write_tools.Context(events.append)
+    r = jt.download_metadata(db, ctx, book_id=dickens)
+    check('download_metadata sends the metadata of the book',
+          calls[-1] == ('A Tale of Two Cities', ['Charles Dickens'], {'goodreads': '1953'}), calls)
+    best = r['candidates'][0]
+    check('download_metadata puts the best match first', r['status'] == 'finished'
+          and best['fields']['title'] == 'A Tale of Two Cities' and best['confidence'] == 'high'
+          and best['match'] == {'title': 'same', 'authors': 'same', 'isbn': 'none'}, r)
+    by_author = {c['fields']['authors'][-1]: c for c in r['candidates'][1:]}
+    check('download_metadata puts an extra author below the same authors', by_author['Globe Fearon']['match']['authors'] == 'more'
+          and by_author['Globe Fearon']['confidence'] == 'medium', r['candidates'])
+    check('download_metadata marks a wrong book as low', by_author['Someone Else']['confidence'] == 'low', r['candidates'])
+    check('download_metadata drops an Unknown title', 'title' not in by_author['Charles Dickens']['fields']
+          and by_author['Charles Dickens']['match']['title'] == 'different', r['candidates'])
+    check('download_metadata finds the sources from the identifiers', best['sources'] == ['Google'], best)
+    check('download_metadata changes nothing', not events and db.field_for('publisher', dickens) is None)
+
+    jt.download_metadata(db, ctx, book_id=dickens, title='Two Cities', isbn='978-0-14-143960-0')
+    check('a query with own values ignores the identifiers of the book',
+          calls[-1] == ('Two Cities', ['Charles Dickens'], {'isbn': '9780141439600'}), calls[-1])
+    fails('download_metadata checks the isbn', jt.download_metadata, db, ctx, book_id=dickens, isbn='123', text='not a valid ISBN')
+    fails('download_metadata needs one id', jt.download_metadata, db, ctx, text='book_id')
+    fails('download_metadata refuses two ids', jt.download_metadata, db, ctx, book_id=dickens, download_id='x', text='Not both')
+    fails('download_metadata checks the timeout', jt.download_metadata, db, ctx, book_id=dickens, timeout=5, text='timeout')
+    fails('download_metadata needs a known download_id', jt.download_metadata, db, ctx, download_id='nope', text='No download')
+
+    release = threading.Event()
+
+    def slow_identify(title, authors, identifiers, timeout):
+        release.wait(10)
+        return [good]
+
+    jt._identify, jt.MAX_WAIT = slow_identify, 0.2
+    first = jt.download_metadata(db, ctx, book_id=dickens)
+    release.set()
+    jt.MAX_WAIT = 10
+    second = jt.download_metadata(db, ctx, download_id=first.get('download_id'))
+    check('a slow download returns its id, and the next call gets the results',
+          first['status'] == 'running' and second['status'] == 'finished' and len(second['candidates']) == 1, (first, second))
+
+    def broken_identify(title, authors, identifiers, timeout):
+        raise RuntimeError('no network')
+
+    jt._identify = broken_identify
+    fails('a failed download is an error', jt.download_metadata, db, ctx, book_id=dickens, text='no network')
+
+    jt._identify = fake_identify
+    did = jt.download_metadata(db, ctx, book_id=dickens)['download_id']
+    fails('apply checks the candidate', jt.apply_downloaded_metadata, db, ctx, did, 9, text='candidate must be')
+    fails('apply checks the fields', jt.apply_downloaded_metadata, db, ctx, did, 0, fields=['cover'], text='cannot come')
+    fails('apply refuses a field that the candidate does not have', jt.apply_downloaded_metadata, db, ctx, did, 0,
+          fields=['series'], text='no value')
+    only = jt.apply_downloaded_metadata(db, ctx, did, 0, fields=['publisher'])
+    check('apply with fields changes only these fields', set(only['changes']) == {'publisher'}, only)
+    plan = jt.apply_downloaded_metadata(db, ctx, did, 0)
+    check('apply plan changes nothing', not plan['applied'] and not events and db.field_for('publisher', dickens) is None, plan)
+    check('apply plan shows the changes', set(plan['changes']) == {
+        'publisher', 'pubdate', 'identifiers', 'languages', 'tags', 'comments', 'rating'}, plan['changes'])
+    check('apply keeps the identifiers of the book', plan['changes']['identifiers']['proposed'] == {
+        'goodreads': '1953', 'isbn': '9780141439600', 'google': 'g1'}, plan['changes']['identifiers'])
+    check('apply adds the tags of the source', plan['changes']['tags']['proposed'] == ['Fiction', 'Classics', 'History'],
+          plan['changes']['tags'])
+    done = jt.apply_downloaded_metadata(db, ctx, did, 0, confirmation_token=plan['confirmation_token'])
+    check('apply sets the metadata', done['applied'] and db.field_for('publisher', dickens) == 'Penguin'
+          and db.field_for('rating', dickens) == 8 and done['backups'] and len(events) == 1, done)
+    fails('apply again has nothing to change', jt.apply_downloaded_metadata, db, ctx, did, 0, text='Nothing to change')
+
+    check('an ISBN-10 matches the same ISBN-13', jt._match(
+        {'title': 'X', 'authors': ['A B'], 'isbn': '0-14-143960-2'},
+        {'title': 'X', 'authors': ['A B'], 'identifiers': {'isbn': '9780141439600'}})[0]['isbn'] == 'same')
+    check('a name with only short words still matches', jt._match(
+        {'title': 'X', 'authors': ['Li Bo'], 'isbn': None},
+        {'title': 'X', 'authors': ['Wu Ye']})[0]['authors'] == 'different')
+    saved_ids = dict(db.field_for('identifiers', dickens))
+    db.set_field('identifiers', {dickens: {'isbn': '9780000000019', 'goodreads': '1953'}})
+    ids_plan = jt.apply_downloaded_metadata(db, ctx, did, 0, fields=['identifiers'])
+    check('apply keeps the ISBN of the book', ids_plan['changes']['identifiers']['proposed']['isbn'] == '9780000000019',
+          ids_plan)
+    db.set_field('identifiers', {dickens: saved_ids})
+    db.set_field('series', {dickens: 'Novels'})
+    db.set_field('series_index', {dickens: 1})
+    good.series, good.series_index = 'Novels', 3
+    sdid = jt.download_metadata(db, ctx, book_id=dickens)['download_id']
+    s_plan = jt.apply_downloaded_metadata(db, ctx, sdid, 0, fields=['series_index'])
+    check('apply sets series_index alone when the user asks', s_plan['changes'] == {
+        'series_index': {'current': 1.0, 'proposed': 3.0}}, s_plan)
+    other = os.path.join(path, '..', 'other-lib')
+    os.mkdir(other)
+    odb = build_library(other)[0]
+    fails('a download cannot change a book in another library', jt.apply_downloaded_metadata, odb, ctx, did, 0,
+          text='different calibre library')
+    odb.close()
+
+    def failing_cover(title, authors, identifiers):
+        raise OSError('temporary DNS failure')
+
+    jt._download_cover = failing_cover
+    e_plan = jt.apply_downloaded_metadata(db, ctx, sdid, 0, fields=['series_index'], cover=True)
+    check('a failed cover download says why', e_plan['cover'] == {'found': False, 'error': 'OSError: temporary DNS failure'},
+          e_plan)
+    jt._download_cover = lambda title, authors, identifiers: (None, 1, 1, 'png', b'x')
+    r_plan = jt.apply_downloaded_metadata(db, ctx, sdid, 0, fields=['series_index'], cover=True)
+    check('the next call tries the cover again', r_plan['cover']['found'], r_plan)
+    cover_file = os.path.join(path, '..', 'downloaded.png')
+    make_cover(cover_file)
+    with open(cover_file, 'rb') as f:
+        image = f.read()
+    covers = []
+
+    class Source:
+        name = 'Test source'
+
+    def fake_cover(title, authors, identifiers):
+        covers.append(title)
+        return (Source(), 300, 450, 'png', image)
+
+    jt._download_cover = fake_cover
+    plan = jt.apply_downloaded_metadata(db, ctx, did, 0, cover=True)
+    check('apply plan shows the cover', plan['cover'] == {
+        'found': True, 'source': 'Test source', 'width': 300, 'height': 450, 'bytes': len(image),
+        'replaces_existing_cover': False} and not plan['changes'], plan)
+    done = jt.apply_downloaded_metadata(db, ctx, did, 0, cover=True, confirmation_token=plan['confirmation_token'])
+    check('apply sets the cover that the plan showed', done['cover_changed'] and db.field_for('cover', dickens)
+          and len(covers) == 1, (done, covers))
+
+    class FakeGui:
+        def __init__(self, result='jobs', active=(), drop=()):
+            self.calls, self.result, self.active, self.drop = [], result, active, drop
+
+        def convert(self, book_ids, fmt):
+            self.calls.append((book_ids, fmt))
+            if self.result != 'jobs':
+                return self.result
+            return {'jobs': [{'job_id': 7, 'book_id': b, 'format': fmt, 'description': 'Convert'}
+                             for b in book_ids if b not in self.drop],
+                    'not_queued': [b for b in book_ids if b in self.drop]}
+
+        def jobs(self, job_ids=None):
+            return [{'job_id': 7, 'book_id': dickens, 'library_id': db.library_id, 'format': 'TXT', 'state': 'finished'},
+                    {'job_id': 8, 'book_id': dickens, 'library_id': 'other', 'format': 'TXT', 'state': 'finished'},
+                    *({'job_id': 9, 'book_id': b, 'format': 'EPUB', 'state': 'running'} for b in self.active)]
+
+    fails('convert_books needs the calibre main window', jt.convert_books, db, ctx, [dickens], 'EPUB', text='main window')
+    gui = FakeGui()
+    ctx = write_tools.Context(events.append, gui=gui)
+    fails('convert_books checks the format', jt.convert_books, db, ctx, [dickens], 'XYZ', text='cannot convert to XYZ')
+    fails('convert_books needs a book with a format', jt.convert_books, db, ctx, [chess], 'EPUB', text='No book to convert')
+    fails('convert_books skips a format that exists', jt.convert_books, db, ctx, [dickens], 'txt', text='already')
+    plan = jt.convert_books(db, ctx, [dickens, chess, notes], '.epub')
+    check('convert_books plan shows the books and the input format', not plan['applied'] and not gui.calls
+          and plan['books'] == [{'id': dickens, 'title': 'A Tale of Two Cities', 'authors': ['Charles Dickens'],
+                                 'input_format': 'TXT', 'replaces_existing': False}]
+          and [s['id'] for s in plan['skipped']] == [chess, notes], plan)
+    done = jt.convert_books(db, ctx, [dickens, chess, notes], '.epub', confirmation_token=plan['confirmation_token'])
+    check('convert_books queues the jobs', done['applied'] and gui.calls == [([dickens], 'EPUB')]
+          and done['jobs'][0]['job_id'] == 7 and 'not_queued' not in done, done)
+    lost = write_tools.Context(events.append, gui=FakeGui(drop=[dickens]))
+    plan = jt.convert_books(db, lost, [dickens], 'EPUB')
+    done = jt.convert_books(db, lost, [dickens], 'EPUB', confirmation_token=plan['confirmation_token'])
+    check('convert_books reports a book that calibre did not queue', done['not_queued'] == [dickens], done)
+    busy = write_tools.Context(events.append, gui=FakeGui(active=[dickens]))
+    fails('convert_books skips a conversion that runs already', jt.convert_books, db, busy, [dickens], 'EPUB',
+          text='waits or runs already')
+    again = jt.convert_books(db, ctx, [dickens], 'TXT', replace=True)
+    check('convert_books with replace converts to a format that exists', again['books'][0]['replaces_existing'], again)
+    status = jt.conversion_status(db, ctx)
+    check('conversion_status shows the format in the library', status['jobs'][0]['format_in_library'], status)
+    check('conversion_status does not look in another library', status['jobs'][1].get('other_library')
+          and 'format_in_library' not in status['jobs'][1], status)
+    for name, result in (('none', None), ('error', {'error': 'queue is busy'})):
+        ctx = write_tools.Context(events.append, gui=FakeGui(result))
+        plan = jt.convert_books(db, ctx, [dickens], 'EPUB')
+        fails(f'convert_books reports a GUI {name}', jt.convert_books, db, ctx, [dickens], 'EPUB',
+              confirmation_token=plan['confirmation_token'], text='calibre' if result is None else 'queue is busy')
+    db.close()
+
+
 def main():
     if '--export-tools' in sys.argv:
         return export_tools()
@@ -600,6 +812,9 @@ def main():
         wlib = os.path.join(root, 'w')
         os.mkdir(wlib)
         test_writes(wlib)
+        jlib = os.path.join(root, 'j')
+        os.mkdir(jlib)
+        test_job_tools(jlib)
     finally:
         if db is not None:
             db.close()

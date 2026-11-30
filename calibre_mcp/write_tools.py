@@ -66,9 +66,11 @@ DEFAULT_POLICY = {'daily': True, 'daily_keep': 7, 'each_write': True, 'each_writ
 
 class Context:
     # The server reads the settings at each call, so a change in the settings dialog works without a restart.
-    def __init__(self, notify=None, policy=None):
+    def __init__(self, notify=None, policy=None, gui=None):
         self.notify = notify or (lambda event: None)
         self.policy = {**DEFAULT_POLICY, **(policy or {})}
+        # The calibre main window gives the job queue for conversions; tests give a fake one.
+        self.gui = gui
 
     def backup(self, db):
         return _backup(db, self.policy)
@@ -685,5 +687,3 @@ WRITE_TOOLS = [
 
 for _t in WRITE_TOOLS:
     _t['write'] = True
-
-WRITE_TOOLS_BY_NAME = {t['name']: t for t in WRITE_TOOLS}

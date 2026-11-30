@@ -1,10 +1,75 @@
 from qt.core import QApplication, QMenu
 
-from calibre.gui2 import Dispatcher, error_dialog, info_dialog
+from calibre.gui2 import Dispatcher, FunctionDispatcher, error_dialog, info_dialog
 from calibre.gui2.actions import InterfaceAction
 
 from calibre_plugins.calibre_mcp.config import prefs
 from calibre_plugins.calibre_mcp.server import MCPServer
+
+
+MAX_KNOWN_JOBS = 200
+
+
+class GuiJobs:
+    # The server thread calls these, and FunctionDispatcher runs them in the GUI thread, because Qt objects need it.
+    def __init__(self, gui):
+        self.gui = gui
+        self.known = {}
+        self.convert = FunctionDispatcher(self._convert)
+        self.jobs = FunctionDispatcher(self._jobs)
+
+    def _convert(self, book_ids, fmt):
+        from calibre.gui2.tools import convert_single_ebook
+        try:
+            action = self.gui.iactions['Convert Books']
+            before = set(action.conversion_jobs)
+            # Automatic conversion uses the saved settings and opens no dialog, as calibre does after it adds books.
+            jobs, changed, bad = convert_single_ebook(
+                self.gui, self.gui.current_db, book_ids, True, fmt, show_no_format_warning=False)
+            if jobs:
+                action.queue_convert_jobs(jobs, changed, bad, list(book_ids), self.gui.library_view.currentIndex(),
+                                          action.book_converted, rows_are_ids=True)
+                self.gui.jobs_pointer.start()
+            library_id = self.gui.current_db.new_api.library_id
+            out = []
+            for job in action.conversion_jobs:
+                if job not in before:
+                    book_id = action.conversion_jobs[job][2]
+                    self.known[job.id] = (job, book_id, fmt, library_id)
+                    out.append({'job_id': job.id, 'book_id': book_id, 'format': fmt,
+                                'description': job.description})
+            for job_id in sorted(self.known)[:-MAX_KNOWN_JOBS]:
+                del self.known[job_id]
+            # A book can lose its input format after the plan, and calibre then does not queue it.
+            queued = {j['book_id'] for j in out}
+            return {'jobs': out, 'not_queued': [b for b in book_ids if b not in queued]}
+        except Exception as e:
+            return {'error': f'calibre could not start the conversion: {type(e).__name__}: {e}'}
+
+    def _jobs(self, job_ids=None):
+        try:
+            out = []
+            for job_id in sorted(self.known) if job_ids is None else job_ids:
+                if job_id not in self.known:
+                    out.append({'job_id': job_id, 'state': 'unknown'})
+                    continue
+                job, book_id, fmt, library_id = self.known[job_id]
+                if job.run_state == job.WAITING:
+                    state = 'waiting'
+                elif job.run_state == job.RUNNING:
+                    state = 'running'
+                else:
+                    state = 'failed' if job.failed else 'stopped' if job.killed else 'finished'
+                # A job ends without a last progress message, so the percent can stay below 100.
+                percent = 100 if state == 'finished' else job.percent
+                row = {'job_id': job_id, 'book_id': book_id, 'library_id': library_id, 'format': fmt, 'state': state,
+                       'percent': percent, 'description': job.description}
+                if state == 'failed':
+                    row['error'] = (job.details or '')[-1500:]
+                out.append(row)
+            return out
+        except Exception as e:
+            return {'error': f'calibre could not read the jobs: {type(e).__name__}: {e}'}
 
 
 class MCPAction(InterfaceAction):
@@ -49,7 +114,8 @@ class MCPAction(InterfaceAction):
                            backup_policy=lambda: {
                                'daily': prefs['backup_daily'], 'daily_keep': prefs['backup_daily_keep'],
                                'each_write': prefs['backup_each_write'],
-                               'each_write_keep': prefs['backup_each_write_keep']})
+                               'each_write_keep': prefs['backup_each_write_keep']},
+                           gui=GuiJobs(self.gui))
         try:
             server.start()
         except OSError as e:

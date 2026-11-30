@@ -82,8 +82,9 @@ what they found important when you summarize a book or recommend the next one.
 ## Change the library
 
 The tools `update_metadata`, `update_metadata_bulk`, `rename_author`,
-`rename_tag`, `rename_series`, `merge_books`, `remove_books`, `set_cover` and
-`add_books` change the library. Each one works in two steps:
+`rename_tag`, `rename_series`, `merge_books`, `remove_books`, `set_cover`,
+`add_books`, `apply_downloaded_metadata` and `convert_books` change the
+library. Each one works in two steps:
 
 1. Call it without `confirmation_token`. It changes nothing and returns a plan.
 2. Show the plan to the user in a short form: what changes, in which books.
@@ -99,6 +100,17 @@ user. If the call says the token does not match, ask for a new plan.
   to keep, then call `merge_books`.
 - `rating` is in stars, 0 to 5. `pubdate` is `YYYY-MM-DD`. `languages` are
   ISO 639 codes such as `eng` or `lit`.
+- To fill gaps from the internet, call `download_metadata` with the
+  `book_id`. If the result has status `running`, call it again with only the
+  `download_id`. Check the `match` of the best candidate: the title and the
+  authors must be `same` or `similar`. Authors `more` means an extra author,
+  often an adapter, so it is a different edition. If no candidate has a
+  `high` confidence, tell the user, and try again with a corrected `title`,
+  `authors` or `isbn`. Never apply a `low` candidate. Then call
+  `apply_downloaded_metadata` with the `candidate` number, and `fields` if
+  the user wants only some fields.
+- `convert_books` starts jobs in calibre. Call `conversion_status` to see
+  when they finish, and tell the user about failed jobs.
 - Removed and merged books go to the calibre trash. The user can restore them
   in calibre with Remove books → Restore recently deleted.
 

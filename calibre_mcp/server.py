@@ -12,7 +12,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 from .tools import TOOLS, TOOLS_BY_NAME, ToolContent, ToolError
-from .write_tools import WRITE_TOOLS, WRITE_TOOLS_BY_NAME, Context
+from .job_tools import JOB_TOOLS
+from .write_tools import WRITE_TOOLS, Context
+
+CHANGE_TOOLS = WRITE_TOOLS + JOB_TOOLS
+CHANGE_TOOLS_BY_NAME = {t['name']: t for t in CHANGE_TOOLS}
 
 ENDPOINT = '/mcp'
 SUPPORTED_VERSIONS = ('2025-11-25', '2025-06-18', '2025-03-26')
@@ -53,7 +57,7 @@ class MCPServer:
     '''Owns the HTTP server thread. ``get_db`` returns the current Cache.'''
 
     def __init__(self, get_db, port, log=print, allow_writes=lambda: False, notify=None,
-                 backup_policy=lambda: None):
+                 backup_policy=lambda: None, gui=None):
         self.get_db = get_db
         self.port = port
         self.log = log
@@ -61,6 +65,7 @@ class MCPServer:
         # Without a change event the GUI keeps showing old values, because it does not read the database again.
         self.notify = notify or (lambda library_path, event: None)
         self.backup_policy = backup_policy
+        self.gui = gui
         self.httpd = None
         self.thread = None
 
@@ -105,7 +110,7 @@ class MCPServer:
             if method == 'ping':
                 return _result(req_id, {})
             if method == 'tools/list':
-                tools = TOOLS + WRITE_TOOLS if self.allow_writes() else TOOLS
+                tools = TOOLS + CHANGE_TOOLS if self.allow_writes() else TOOLS
                 return _result(req_id, {'tools': [
                     {k: t[k] for k in ('name', 'title', 'description', 'inputSchema', 'annotations')}
                     for t in tools
@@ -145,7 +150,7 @@ class MCPServer:
 
     def call_tool(self, params):
         name = params.get('name')
-        tool = TOOLS_BY_NAME.get(name) or WRITE_TOOLS_BY_NAME.get(name)
+        tool = TOOLS_BY_NAME.get(name) or CHANGE_TOOLS_BY_NAME.get(name)
         if tool is None:
             raise _InvalidParams(f'Unknown tool: {name}')
         if tool.get('write') and not self.allow_writes():
@@ -165,7 +170,7 @@ class MCPServer:
             return _tool_text('No calibre library is open.', True)
         try:
             if tool.get('write'):
-                ctx = Context(lambda event: self._notify(db, event), self.backup_policy())
+                ctx = Context(lambda event: self._notify(db, event), self.backup_policy(), self.gui)
                 result = tool['fn'](db, ctx, **args)
                 if result.get('applied'):
                     self.log(f'calibre-mcp: {name} changed the library')
