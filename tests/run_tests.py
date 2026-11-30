@@ -298,7 +298,7 @@ def main():
     if '--export-tools' in sys.argv:
         return export_tools()
     # calibre on Windows refuses new library paths over 75 characters, so use a short folder in TEMP.
-    root = tempfile.mkdtemp(prefix='cmt-', dir=os.environ.get('TEMP'))
+    root = tempfile.mkdtemp(prefix='cmt-', dir=os.environ.get('TEMP') if os.name == 'nt' else None)
     lib = os.path.join(root, 'lib')
     os.mkdir(lib)
     db = None
