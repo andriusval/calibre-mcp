@@ -11,7 +11,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-from .tools import TOOLS, TOOLS_BY_NAME, ToolError
+from .tools import TOOLS, TOOLS_BY_NAME, ToolContent, ToolError
 
 ENDPOINT = '/mcp'
 SUPPORTED_VERSIONS = ('2025-11-25', '2025-06-18', '2025-03-26')
@@ -35,6 +35,8 @@ def _error(req_id, code, message):
 
 
 def _tool_text(payload, is_error=False):
+    if isinstance(payload, ToolContent):
+        return {'content': list(payload), 'isError': is_error}
     text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, indent=1)
     return {'content': [{'type': 'text', 'text': text}], 'isError': is_error}
 

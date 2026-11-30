@@ -18,6 +18,8 @@ is read-only: nothing you call can change a book, a tag or a highlight.
 | A quotable passage around a match | `get_passage`, after `search_full_text` |
 | Their own highlights and notes | `get_annotations` |
 | Whether full-text search is ready, how big the library is | `library_info` |
+| Books that may be duplicates | `find_duplicates` |
+| The cover of a book | `get_cover` |
 
 Book ids come from `search_books` or `search_full_text`. Don't guess them.
 

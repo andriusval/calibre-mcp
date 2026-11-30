@@ -105,6 +105,8 @@ That's it. Keep calibre open, and ask away.
 | `search_full_text` | Search inside the books; one highlighted snippet per matching book |
 | `get_passage` | A longer passage around a match, for quoting in context |
 | `get_annotations` | Highlights and notes from the calibre viewer, optionally filtered |
+| `find_duplicates` | Groups of books with the same title and first author |
+| `get_cover` | The cover image of a book, scaled down |
 
 ## Codex and other MCP clients
 

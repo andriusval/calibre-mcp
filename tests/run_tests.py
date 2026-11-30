@@ -175,7 +175,7 @@ def test_http(db, ids):
 
         status, r = rpc(url, 'tools/list', headers={'MCP-Protocol-Version': '2025-06-18'})
         names = [t['name'] for t in r['result']['tools']]
-        check('tools/list returns 7 tools', len(names) == 7, names)
+        check('tools/list returns 9 tools', len(names) == 9, names)
         check('every tool has a title', all(t.get('title') for t in r['result']['tools']))
         with open(TOOLS_JSON, encoding='utf-8') as f:
             exported = json.load(f)
@@ -246,6 +246,51 @@ def test_http(db, ids):
         server.stop()
 
 
+def make_cover(path):
+    from qt.core import QImage
+    img = QImage(300, 450, QImage.Format.Format_RGB32)
+    img.fill(0x336699)
+    img.save(path, 'PNG')
+
+
+def test_read_tools(path):
+    db, ids = build_library(path)
+    dickens, chess = ids[0], ids[1]
+    try:
+        check('find_duplicates finds no groups', tools.find_duplicates(db)['total_groups'] == 0)
+        dup = db.add_books([(Metadata('The Tale of Two Cities!', ['charles dickens']), {})])[0][0]
+        groups = tools.find_duplicates(db)
+        check('find_duplicates ignores case, punctuation and a leading article', groups['total_groups'] == 1
+              and [b['id'] for b in groups['groups'][0]] == [dickens, dup], groups)
+
+        check('get_cover without a cover', tools.get_cover(db, chess) == {'book_id': chess, 'has_cover': False})
+        png = os.path.join(path, '..', 'cover.png')
+        make_cover(png)
+        with open(png, 'rb') as f:
+            db.set_cover({chess: f.read()})
+        cover = tools.get_cover(db, chess, max_size=200)
+        check('get_cover returns a scaled image', isinstance(cover, tools.ToolContent)
+              and cover[0]['type'] == 'image' and json.loads(cover[1]['text'])['height'] == 200, cover[1:])
+        try:
+            tools.get_cover(db, chess, max_size=0)
+            check('get_cover checks max_size', False)
+        except tools.ToolError:
+            check('get_cover checks max_size', True)
+
+        server = MCPServer(lambda: db, 0, log=lambda *a: None)
+        server.start()
+        server.port = server.httpd.server_address[1]
+        try:
+            status, r = rpc(server.url, 'tools/call', {'name': 'get_cover', 'arguments': {'book_id': chess}})
+            content = r['result']['content']
+            check('get_cover over HTTP sends image content', content[0]['type'] == 'image'
+                  and content[0]['mimeType'] == 'image/jpeg' and not r['result']['isError'], content[1:])
+        finally:
+            server.stop()
+    finally:
+        db.close()
+
+
 def bridge(port, *messages):
     '''Runs mcp/bridge.py under the system python3, as the Claude plugin does.'''
     lines = ''.join(json.dumps(m) + '\n' for m in messages)
@@ -269,7 +314,7 @@ def test_bridge(port):
     check('bridge: one reply per request, none for notifications', [x['id'] for x in r] == [0, 1, 2, 3], r)
     check('bridge: rejects the 2026-07-28 probe so clients fall back', 'error' in r[0], r[0])
     check('bridge: initialize', r[1]['result']['protocolVersion'] == '2025-06-18', r[1])
-    check('bridge: tools/list forwarded', len(r[2]['result']['tools']) == 7, r[2])
+    check('bridge: tools/list forwarded', len(r[2]['result']['tools']) == 9, r[2])
     payload = json.loads(r[3]['result']['content'][0]['text'])
     check('bridge: tools/call forwarded', payload['total'] == 1, payload)
 
@@ -279,7 +324,7 @@ def test_bridge(port):
         dead = s.getsockname()[1]
     r = bridge(dead, init, tools_list, call)
     check('bridge offline: initialize still works', 'result' in r[0], r)
-    check('bridge offline: tools/list from tools.json', len(r[1]['result']['tools']) == 7, r[1])
+    check('bridge offline: tools/list from tools.json', len(r[1]['result']['tools']) == 9, r[1])
     check('bridge offline: tools/call says to open calibre',
           r[2]['result']['isError'] and 'open calibre' in r[2]['result']['content'][0]['text'], r[2])
 
@@ -306,6 +351,9 @@ def main():
         test_tools(db, ids)
         test_http(db, ids)
         test_full_text(db, ids)
+        rlib = os.path.join(root, 'r')
+        os.mkdir(rlib)
+        test_read_tools(rlib)
     finally:
         if db is not None:
             db.close()

@@ -4,6 +4,10 @@ and plain arguments, and returns something JSON-serializable. Nothing here
 touches the GUI, and nothing here writes to the library.
 '''
 
+import base64
+import json
+import re
+
 from calibre.utils.date import is_date_undefined
 
 FTS_DISABLED = (
@@ -16,6 +20,11 @@ MAX_SNIPPET_WORDS = 200
 
 class ToolError(Exception):
     '''A problem the caller can fix; reported to the client as isError.'''
+
+
+# An image cannot go into the JSON text of a result, so such a tool returns its MCP content items in this list.
+class ToolContent(list):
+    pass
 
 
 def _date(value):
@@ -205,6 +214,53 @@ def get_annotations(db, book_id=None, query=None, limit=50):
     }
 
 
+def _title_key(title):
+    # Ignore case, punctuation and a leading English article, as most duplicates differ only there.
+    words = re.sub(r'[\W_]+', ' ', (title or '').lower()).strip()
+    return re.sub(r'^(the|a|an) ', '', words)
+
+
+def _author_key(authors):
+    return re.sub(r'[\W_]+', '', authors[0].lower()) if authors else ''
+
+
+def find_duplicates(db, limit=50):
+    ids = db.all_book_ids()
+    titles = db.all_field_for('title', ids)
+    authors = db.all_field_for('authors', ids)
+    groups = {}
+    for bid in ids:
+        key = (_title_key(titles[bid]), _author_key(authors[bid]))
+        if key[0]:
+            groups.setdefault(key, []).append(bid)
+    found = sorted((sorted(g) for g in groups.values() if len(g) > 1),
+                   key=lambda g: (-len(g), titles[g[0]].lower()))
+    return {
+        'total_groups': len(found),
+        'groups': [
+            [{**_book_summary(db, b), 'added': _date(db.field_for('timestamp', b))} for b in g]
+            for g in found[:limit]
+        ],
+    }
+
+
+def get_cover(db, book_id, max_size=600):
+    _require_book(db, book_id)
+    if isinstance(max_size, bool) or not isinstance(max_size, int) or not 100 <= max_size <= 2000:
+        raise ToolError('max_size must be a whole number from 100 to 2000.')
+    data = db.cover(book_id)
+    if not data:
+        return {'book_id': book_id, 'has_cover': False}
+    from calibre.utils.img import scale_image
+    width, height, data = scale_image(data, width=max_size, height=max_size, compression_quality=85)
+    info = {'book_id': book_id, 'title': db.field_for('title', book_id), 'has_cover': True,
+            'width': width, 'height': height}
+    return ToolContent([
+        {'type': 'image', 'data': base64.b64encode(data).decode('ascii'), 'mimeType': 'image/jpeg'},
+        {'type': 'text', 'text': json.dumps(info, ensure_ascii=False)},
+    ])
+
+
 def _limit(default, maximum):
     return {'type': 'integer', 'minimum': 1, 'maximum': maximum, 'default': default}
 
@@ -308,6 +364,30 @@ TOOLS = [
                 'query': {'type': 'string'},
                 'limit': _limit(50, 500),
             },
+        },
+    },
+    {
+        'name': 'find_duplicates',
+        'title': 'Find duplicate books',
+        'description': (
+            'Groups of books that have the same title and first author, if you ignore case, '
+            'punctuation and a leading "The", "A" or "An". The largest groups come first.'
+        ),
+        'fn': find_duplicates,
+        'inputSchema': {'type': 'object', 'properties': {'limit': _limit(50, 500)}},
+    },
+    {
+        'name': 'get_cover',
+        'title': 'Get cover',
+        'description': 'The cover image of one book, scaled to fit in max_size pixels.',
+        'fn': get_cover,
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'book_id': {'type': 'integer'},
+                'max_size': {'type': 'integer', 'minimum': 100, 'maximum': 2000, 'default': 600},
+            },
+            'required': ['book_id'],
         },
     },
 ]

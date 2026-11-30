@@ -181,5 +181,51 @@
       "readOnlyHint": true,
       "openWorldHint": false
     }
+  },
+  {
+    "name": "find_duplicates",
+    "title": "Find duplicate books",
+    "description": "Groups of books that have the same title and first author, if you ignore case, punctuation and a leading \"The\", \"A\" or \"An\". The largest groups come first.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 50
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "get_cover",
+    "title": "Get cover",
+    "description": "The cover image of one book, scaled to fit in max_size pixels.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "book_id": {
+          "type": "integer"
+        },
+        "max_size": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 2000,
+          "default": 600
+        }
+      },
+      "required": [
+        "book_id"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
   }
 ]
