@@ -297,8 +297,9 @@ def export_tools():
 def main():
     if '--export-tools' in sys.argv:
         return export_tools()
-    root = tempfile.mkdtemp(prefix='calibre-mcp-test-')
-    lib = os.path.join(root, 'library')
+    # calibre on Windows refuses new library paths over 75 characters, so use a short folder in TEMP.
+    root = tempfile.mkdtemp(prefix='cmt-', dir=os.environ.get('TEMP'))
+    lib = os.path.join(root, 'lib')
     os.mkdir(lib)
     db = None
     try:
