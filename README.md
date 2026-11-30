@@ -132,9 +132,13 @@ codex mcp add calibre -- python3 /path/to/calibre-mcp/mcp/bridge.py
 On Windows, `python3` is often not on PATH. The bridge also runs with the
 Python that calibre includes, through `calibre-debug -e`:
 
-```sh
-codex mcp add calibre -- "C:\Program Files\Calibre2\calibre-debug.exe" -e C:\path\to\calibre-mcp\mcp\bridge.py
+```bat
+codex mcp add calibre -- "C:\Program Files\Calibre2\calibre-debug.exe" -e "C:\path\to\calibre-mcp\mcp\bridge.py"
 ```
+
+`calibre-debug` loads your calibre plugins before the bridge starts. If a
+plugin writes text to the output when it loads, the client cannot read the
+bridge. In that case, use `python3`.
 
 OpenAI's plugin directory only takes MCP servers at public HTTPS URLs, so
 calibre-mcp isn't listed there. Your library never leaves your machine.
